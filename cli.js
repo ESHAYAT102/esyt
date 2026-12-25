@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import * as p from "@clack/prompts";
-import fs from "fs";
+import nodeFs from "fs";
 import path from "path";
 import { execSync } from "child_process";
 // Import helper functions from lib/flags.js
@@ -26,7 +26,7 @@ function detectPackageManager() {
       addDevCmd: "bun add -d",
       dlxCmd: "bunx",
       createViteCmd(projectName, template) {
-        return `bun create vite@latest ${projectName} --template ${template}`;
+        return `bun create vite@latest ${projectName} --template ${template} --no-interactive --no-immediate`;
       },
       createNextCmd(projectName, flags) {
         return `bunx create-next-app@latest ${projectName} ${flags}`;
@@ -42,7 +42,7 @@ function detectPackageManager() {
       addDevCmd: "pnpm add -D",
       dlxCmd: "pnpm dlx",
       createViteCmd(projectName, template) {
-        return `pnpm create vite@latest ${projectName} --template ${template}`;
+        return `pnpm create vite@latest ${projectName} --template ${template} --no-interactive --no-immediate`;
       },
       createNextCmd(projectName, flags) {
         return `pnpm create next-app@latest ${projectName} ${flags}`;
@@ -57,7 +57,7 @@ function detectPackageManager() {
     addDevCmd: "npm i -D",
     dlxCmd: "npx",
     createViteCmd(projectName, template) {
-      return `npm create vite@latest ${projectName} -- --template ${template}`;
+      return `npm create vite@latest ${projectName} -- --template ${template} --no-interactive --no-immediate`;
     },
     createNextCmd(projectName, flags) {
       return `npx create-next-app@latest ${projectName} ${flags}`;
@@ -90,13 +90,24 @@ async function run() {
       // clear invalid keys so interactive prompts run for them
       flags[k] = undefined;
     }
-    // Helper to run or print commands depending on dryRun/yes flags
+    // Traverse the same setup in preview mode without touching the project.
+    const fs = flags.dryRun
+      ? {
+          existsSync: () => false,
+          mkdirSync() {},
+          rmSync() {},
+          unlinkSync() {},
+          writeFileSync() {},
+        }
+      : nodeFs;
+    const logSetup = flags.dryRun ? () => {} : console.log;
+    let commandDirectory = process.cwd();
     const runCommand = (cmd, options = {}) => {
       if (flags.dryRun) {
         console.log(`[dry-run] ${cmd}`);
         return;
       }
-      return execSync(cmd, options);
+      return execSync(cmd, { cwd: commandDirectory, ...options });
     };
 
     // If user provided --yes, fill sensible defaults for any missing values so
@@ -112,7 +123,9 @@ async function run() {
       flags.selectedIDE = flags.selectedIDE || "None";
       // runDevServer default only makes sense if installDeps is true
       flags.runDevServer =
-        typeof flags.runDevServer === "boolean" ? flags.runDevServer : true;
+        typeof flags.runDevServer === "boolean"
+          ? flags.runDevServer
+          : flags.installDeps;
     }
     if (flags.help) {
       printHelp();
@@ -121,7 +134,7 @@ async function run() {
     if (flags.version) {
       try {
         const pkg = JSON.parse(
-          fs.readFileSync(path.join(process.cwd(), "package.json"), "utf8"),
+          nodeFs.readFileSync(path.join(process.cwd(), "package.json"), "utf8"),
         );
         console.log(pkg.version || "");
       } catch (e) {
@@ -333,26 +346,23 @@ async function run() {
     }
 
     const projectPath = path.join(process.cwd(), projectName);
+    if (flags.dryRun) {
+      console.log(`[dry-run] Previewing ${framework} setup in ${projectPath}`);
+    }
 
     // --- Framework-specific project creation ---
     if (framework === "Vite") {
+      if (
+        fs.existsSync(projectPath) &&
+        nodeFs.readdirSync(projectPath).some((entry) => entry !== ".git")
+      ) {
+        throw new Error(`The Vite project directory is not empty: ${projectPath}`);
+      }
       const template = language === "JavaScript" ? "react" : "react-ts";
       const viteCommand = pm.createViteCmd(projectName, template);
-      console.log(`Running: ${viteCommand}`);
-      // Newer versions of the Vite create flow ask interactive questions
-      // (e.g. "Use rolldown-vite (Experimental)?" and "Install with bun and start now?").
-      // Auto-answer these prompts with "no" by sending two "no\n" lines to stdin.
-      // We keep stdout/stderr inherited so the user still sees the command output.
-      try {
-        runCommand(viteCommand, {
-          stdio: ["pipe", "inherit", "inherit"],
-          input: Buffer.from("no\nno\n"),
-        });
-      } catch (err) {
-        throw err;
-      }
-
-      process.chdir(projectPath);
+      logSetup(`Running: ${viteCommand}`);
+      runCommand(viteCommand, { stdio: "inherit" });
+      commandDirectory = projectPath;
 
       try {
         if (installDeps) {
@@ -455,7 +465,7 @@ export const router = createBrowserRouter([
               ? `import { RouterProvider } from "react-router-dom";\nimport { router } from "./routes/Routes${
                   language === "JavaScript" ? ".jsx" : ".tsx"
                 }";\n\nfunction App() {\n  return (\n    <>\n      <RouterProvider router={router} />\n    </>\n  );\n}\n\nexport default App;`
-              : `import Navbar from "./components/Navbar";\nimport Home from "./pages/Home";\nimport Footer from "./components/Footer";\n\nexport default function App() {\n  return (\n    <>\n      <Navbar/>\n      <Footer/>\n    </>\n  );\n}`;
+              : `import Navbar from "./components/Navbar";\nimport Home from "./pages/Home";\nimport Footer from "./components/Footer";\n\nexport default function App() {\n  return (\n    <>\n      <Navbar/>\n      <Home/>\n      <Footer/>\n    </>\n  );\n}`;
             fs.writeFileSync(appJsxPath, appContent);
           } catch (error) {}
         }
@@ -599,7 +609,7 @@ export const router = createBrowserRouter([
         for (const np of flags.npmPackages) {
           if (mappedFlagPackages.has(np)) continue;
           try {
-            console.log(`Installing extra package: ${np}`);
+            logSetup(`Installing extra package: ${np}`);
             runCommand(`${pm.addCmd} ${np}`, { stdio: "inherit" });
           } catch (error) {
             console.error(`Failed to install ${np}: ${error.message}`);
@@ -652,15 +662,15 @@ export const router = createBrowserRouter([
         nextFlagsParts.push("--turbopack", '--import-alias "@/*"');
       }
       // Add React Compiler flag (disabled) to suppress prompt
-      nextFlagsParts.push("--no-react-compiler");
+      nextFlagsParts.push("--no-react-compiler", "--skip-install", "--disable-git");
       const nextCommand = pm.createNextCmd(
         projectName,
         nextFlagsParts.join(" "),
       );
-      console.log(`Running: ${nextCommand}`);
+      logSetup(`Running: ${nextCommand}`);
       runCommand(nextCommand, { stdio: "inherit" });
-      console.log("Next.js project created.");
-      process.chdir(projectPath);
+      logSetup("Next.js project created.");
+      commandDirectory = projectPath;
       // Cleanup: Remove README.md for Next.js projects (to match Vite cleanup)
       try {
         const readmePath = path.join(projectPath, "README.md");
@@ -668,13 +678,12 @@ export const router = createBrowserRouter([
           fs.unlinkSync(readmePath);
         }
       } catch (error) {}
-      console.log(`Changed directory to: ${projectName}`);
       try {
         if (installDeps) {
-          console.log("Installing initial dependencies...");
+          logSetup("Installing initial dependencies...");
           runCommand(pm.installCmd, { stdio: "inherit" });
         } else {
-          console.log(
+          logSetup(
             "Skipping initial dependencies installation as requested.",
           );
         }
@@ -696,7 +705,7 @@ export const router = createBrowserRouter([
         const componentsDir = path.join(baseAppDir, "components");
         if (!fs.existsSync(componentsDir)) {
           fs.mkdirSync(componentsDir);
-          console.log("Created components directory inside app.");
+          logSetup("Created components directory inside app.");
         }
         const ext = language === "JavaScript" ? "jsx" : "tsx";
         const navbarPath = path.join(componentsDir, `Navbar.${ext}`);
@@ -709,7 +718,7 @@ export const router = createBrowserRouter([
           footerPath,
           `export default function Footer() {\n  return (\n    <footer className="p-16 border-t border-slate-200">\n      <h1>Footer</h1>\n    </footer>\n  )\n}`,
         );
-        console.log(
+        logSetup(
           "Created Navbar and Footer components inside app/components.",
         );
       } catch (error) {
@@ -731,7 +740,7 @@ export const router = createBrowserRouter([
             ? `export default function handler(req, res) {\n  res.status(200).json({ message: 'Hello from Next.js API!' });\n}`
             : `import { NextApiRequest, NextApiResponse } from 'next';\nexport default function handler(req: NextApiRequest, res: NextApiResponse) {\n  res.status(200).json({ message: 'Hello from Next.js API!' });\n}`,
         );
-        console.log("Created sample API route.");
+        logSetup("Created sample API route.");
       } catch (error) {
         console.error("Error creating API route:", error.message);
       }
@@ -743,15 +752,12 @@ export const router = createBrowserRouter([
         } else {
           baseAppDir = path.join(projectPath, "app");
         }
-        const ext =
-          language === "TypeScript"
-            ? "tsx"
-            : language === "JavaScript"
-              ? "jsx"
-              : "js";
+        const isTypeScript = language === "TypeScript";
+        const ext = isTypeScript ? "tsx" : "js";
         const layoutFile = path.join(baseAppDir, `layout.${ext}`);
-        const layoutCode = `import type { Metadata } from "next";
-import { Geist, Geist_Mono } from "next/font/google";
+        const metadataImport = isTypeScript ? 'import type { Metadata } from "next";\n' : "";
+        const childrenType = isTypeScript ? ": Readonly<{ children: React.ReactNode }>" : "";
+        const layoutCode = `${metadataImport}import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
 
 const geistSans = Geist({
@@ -764,20 +770,16 @@ const geistMono = Geist_Mono({
   subsets: ["latin"],
 });
 
-export const metadata: Metadata = {
+export const metadata${isTypeScript ? ": Metadata" : ""} = {
   title: "ESYT App",
   description: "Project created with ESYT",
 };
 
-export default function RootLayout({
-  children,
-}: Readonly<{
-  children: React.ReactNode;
-}>) {
+export default function RootLayout({ children }${childrenType}) {
   return (
     <html lang=\"en\">
       <body
-        className={\`${geistSans.variable} ${geistMono.variable} antialiased\`}
+        className={[geistSans.variable, geistMono.variable, "antialiased"].join(" ")}
       >
         {children}
       </body>
@@ -786,7 +788,7 @@ export default function RootLayout({
 }
 `;
         fs.writeFileSync(layoutFile, layoutCode);
-        console.log(`Created layout file as app/layout.${ext}`);
+        logSetup(`Created layout file as app/layout.${ext}`);
       } catch (error) {
         console.error("Error creating layout file:", error.message);
       }
@@ -795,7 +797,7 @@ export default function RootLayout({
         const envPath = path.join(projectPath, ".env.local");
         if (!fs.existsSync(envPath)) {
           fs.writeFileSync(envPath, `NEXT_PUBLIC_EXAMPLE=\n`);
-          console.log("Created .env.local file.");
+          logSetup("Created .env.local file.");
         }
       } catch (error) {
         console.error("Error creating .env.local:", error.message);
@@ -808,25 +810,25 @@ export default function RootLayout({
         } else {
           baseAppDir = path.join(projectPath, "app");
         }
-        const ext = language === "TypeScript" ? "tsx" : "jsx";
+        const ext = language === "TypeScript" ? "tsx" : "js";
         const mainPageFile = path.join(baseAppDir, `page.${ext}`);
         fs.writeFileSync(
           mainPageFile,
           `export default function Home() {\n  return (\n    <div>\n      <h1>ESYT</h1>\n    </div>\n  );\n}`,
         );
-        console.log(`Overwritten main page as app/page.${ext}`);
+        logSetup(`Overwritten main page as app/page.${ext}`);
       } catch (error) {
         console.error("Error writing main page:", error.message);
       }
       // Install selected packages (Next.js compatible)
       if (installDeps && packages.length > 0) {
-        console.log("\nInstalling selected packages...");
+        logSetup("\nInstalling selected packages...");
         for (const pkg of packages) {
           try {
             switch (pkg) {
               case "TailwindCSS":
                 // For Next.js, install tailwindcss, @tailwindcss/postcss, postcss
-                execSync(
+                runCommand(
                   `${pm.addCmd} tailwindcss @tailwindcss/postcss postcss`,
                   { stdio: "inherit" },
                 );
@@ -900,7 +902,7 @@ export default function RootLayout({
                 runCommand(`${pm.addCmd} next-pwa`, { stdio: "inherit" });
                 break;
             }
-            console.log(`✅ ${pkg} installed.`);
+            logSetup(`✅ ${pkg} installed.`);
           } catch (error) {
             console.error(`❌ Failed to install ${pkg}: ${error.message}`);
           }
@@ -910,7 +912,7 @@ export default function RootLayout({
           for (const np of flags.npmPackages) {
             if (mappedFlagPackages.has(np)) continue;
             try {
-              console.log(`Installing extra package: ${np}`);
+              logSetup(`Installing extra package: ${np}`);
               runCommand(`${pm.addCmd} ${np}`, { stdio: "inherit" });
             } catch (error) {
               console.error(`Failed to install ${np}: ${error.message}`);
@@ -924,7 +926,7 @@ export default function RootLayout({
     // Open the project with the selected IDE
     try {
       if (selectedIDE !== "None") {
-        console.log(`\nOpening project with ${selectedIDE}...`);
+        logSetup(`\nOpening project with ${selectedIDE}...`);
         try {
           let ideCommand = "";
           switch (selectedIDE) {
@@ -946,7 +948,7 @@ export default function RootLayout({
           }
           if (ideCommand) {
             runCommand(ideCommand, { stdio: "inherit" });
-            console.log(`✅ Project opened with ${selectedIDE}.`);
+            logSetup(`✅ Project opened with ${selectedIDE}.`);
           }
         } catch (error) {
           console.error(
@@ -964,7 +966,7 @@ export default function RootLayout({
     // --- Git init, IDE, dev server, etc. (shared) ---
     if (gitInit) {
       try {
-        console.log("\nInitializing Git repository...");
+        logSetup("\nInitializing Git repository...");
         runCommand("git init", { stdio: "inherit" });
         const gitignorePath = path.join(projectPath, ".gitignore");
         if (!fs.existsSync(gitignorePath)) {
@@ -972,28 +974,20 @@ export default function RootLayout({
             gitignorePath,
             `# Logs\nlogs\n*.log\nnpm-debug.log*\nyarn-debug.log*\nyarn-error.log*\npnpm-debug.log*\nlerna-debug.log*\n\n# Dependencies\nnode_modules\n*.local\n\n# Editor directories and files\n.vscode/*\n!.vscode/extensions.json\n.idea\n.DS_Store\n*.suo\n*.ntvs*\n*.njsproj\n*.sln\n*.sw?\n\n# Environment variables\n.env\n.env.local\n.env.development.local\n.env.test.local\n.env.production.local\n`,
           );
-          console.log("Created .gitignore file.");
+          logSetup("Created .gitignore file.");
         }
-        console.log("✅ Git repository initialized.");
+        logSetup("✅ Git repository initialized.");
       } catch (error) {
         console.error(
           `❌ Failed to initialize Git repository: ${error.message}`,
         );
-      }
-    } else {
-      // Remove .git folder if it exists
-      const gitFolder = path.join(projectPath, ".git");
-      if (fs.existsSync(gitFolder)) {
-        fs.rmSync(gitFolder, { recursive: true, force: true });
       }
     }
 
     // Run dev server if selected
     if (runDevServer) {
       try {
-        console.log(`\nStarting development server with ${pm.name}...`);
-        // Change to project directory
-        process.chdir(projectPath);
+        logSetup(`\nStarting development server with ${pm.name}...`);
         // Run the dev server command
         runCommand(`${pm.name} run dev`, { stdio: "inherit" });
       } catch (error) {
@@ -1006,7 +1000,11 @@ export default function RootLayout({
       }
     }
 
-    console.log("\n✨ Project setup complete! ✨");
+    if (flags.dryRun) {
+      console.log("[dry-run] No commands were executed and no files were changed.");
+    } else {
+      console.log("\n✨ Project setup complete! ✨");
+    }
   } catch (error) {
     console.error(
       "\n❌ An error occurred during project setup:",
