@@ -7,7 +7,7 @@
     "esyt": "cli.js"
   },
   "scripts": {
-    "test": "node ./tests/test-flags.js"
+    "test": "node --test"
   },
   "keywords": [
     "esyt",
